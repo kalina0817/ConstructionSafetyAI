@@ -4,6 +4,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from inference_graph import DETECTIONS, read_report, report_path as find_report_path
+
 from PIL import Image, ImageDraw, ImageFont
 
 
@@ -102,7 +104,7 @@ def load_review_items(project_root):
                     f"ID: {run_id!r}"
                 )
 
-            report_path = run_folder / "detections.json"
+            report_path = find_report_path(run_folder, DETECTIONS)
             overlay_path = run_folder / "unified_detections.jpg"
 
             if not report_path.is_file():
@@ -117,8 +119,7 @@ def load_review_items(project_root):
                     f"{overlay_path}"
                 )
 
-            with report_path.open("r", encoding="utf-8") as report_file:
-                report = json.load(report_file)
+            report = read_report(report_path)
 
             source_image = Path(report.get("input_image", ""))
             if not source_image.is_absolute():

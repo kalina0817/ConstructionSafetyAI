@@ -78,22 +78,30 @@ them.
 streamlit run app.py
 ```
 
-Open **Image screening**, upload one site photo, choose a detection model and
-a reasoning model, and click **Run Screening**. The selected detector loads
-its trained PPE, Toolset-35, and Vehicles checkpoints automatically. The
-results include an annotated image, scene graph, five PPE assessments per
-detected worker, and a downloadable JSON report.
+Open **Check a photo**, upload one site photo, choose a detection model and
+a reasoning method, and click **Run Screening**. The selected family loads
+its trained PPE, Toolset-35, and Vehicles checkpoints. Alerts appear automatically
+with photo evidence and five gear checks per detected worker. The report opens
+with bar charts of safety alerts and protective gear checks. Open **Saved reports** to review earlier checks.
+To view a saved GraphML file directly, double-click it in File Explorer after
+the viewer is registered, or run `Open GraphML.cmd` and choose the file.
 
-Scene-graph rules run locally without Ollama. To use MiniCPM-V or Qwen3-VL,
-start Ollama and check that `minicpm-v:latest` or `qwen3-vl:4b-instruct` is
-installed. The app reports an error if the selected reasoning model is
-unavailable. Optional human review is available after screening.
+Scene-graph rules run locally without Ollama. MiniCPM-V and Qwen3-VL use the
+installed Ollama models `minicpm-v:latest` and `qwen3-vl:4b-instruct`. The app
+preserves rule-based alerts if a visual check is incomplete. Each new run under
+`reports/screening_runs_v2` saves `detector/detections.graphml` and
+`screening_report.graphml`. Runs that use a visual model also save
+`visual_reasoning.graphml`. Command-line inference saves `detections.graphml`
+in its output run folder. To convert an additional folder of archived runs,
+run `python migrate_inference_reports.py path/to/reports`.
 
-The original single-purpose screening page remains available:
+Run the fixed-detector comparison on the original 12 pilot photos:
 
 ```powershell
-streamlit run integrated_app.py
+python run_screening_pilot.py
 ```
+
+Each comparison is saved in a new folder under `reports/screening_pilots_v2`.
 
 For command-line inference:
 

@@ -1,6 +1,8 @@
 
 import json
 from pathlib import Path
+
+from inference_graph import DETECTIONS, read_report, report_path
 from datetime import datetime, timezone
 
 from pipeline_paths import resolve_run_folder
@@ -64,7 +66,7 @@ def main():
     run_folder = resolve_run_folder(
         "Associate confirmed PPE findings with detected workers."
     )
-    detections_file = run_folder / "detections.json"
+    detections_file = report_path(run_folder, DETECTIONS)
     adjudicated_file = run_folder / "adjudicated_findings.json"
     output_file = run_folder / "worker_level_findings.json"
 
@@ -72,8 +74,7 @@ def main():
         if not path.exists():
             raise FileNotFoundError(f"Required file not found: {path}")
 
-    with detections_file.open("r", encoding="utf-8") as file:
-        detection_report = json.load(file)
+    detection_report = read_report(detections_file)
 
     with adjudicated_file.open("r", encoding="utf-8") as file:
         adjudicated = json.load(file)

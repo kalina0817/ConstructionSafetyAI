@@ -55,7 +55,6 @@ reports = st.Page(
 
 with st.sidebar:
     st.subheader("Construction Safety AI")
-    st.caption("Jobsite Photo Review")
 
 navigation = st.navigation(
     {

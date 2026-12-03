@@ -1,9 +1,11 @@
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
+
+
+from inference_graph import DETECTIONS, read_report, report_paths
 
 
 FORBIDDEN_OBSERVATION_PATTERNS = [
@@ -22,10 +24,9 @@ FORBIDDEN_OBSERVATION_PATTERNS = [
 def validate_report(report_path):
     """Check automatic safety finding observations for misleading wording."""
     try:
-        with report_path.open("r", encoding="utf-8") as file:
-            report = json.load(file)
-    except (OSError, json.JSONDecodeError) as exc:
-        return [f"{report_path}: cannot read valid JSON: {exc}"]
+        report = read_report(report_path)
+    except (OSError, ValueError) as exc:
+        return [f"{report_path}: cannot read a valid inference report: {exc}"]
 
     assessment = report.get("safety_assessment", {})
     findings = assessment.get("findings", [])
@@ -71,7 +72,7 @@ def main():
     parser.add_argument(
         "--reports-dir",
         required=True,
-        help="Directory containing generated detections.json reports.",
+        help="Directory containing generated inference reports.",
     )
     args = parser.parse_args()
 
@@ -81,10 +82,10 @@ def main():
         print(f"ERROR: Directory not found: {reports_dir}")
         return 2
 
-    report_files = sorted(reports_dir.rglob("detections.json"))
+    report_files = report_paths(reports_dir, DETECTIONS)
 
     if not report_files:
-        print(f"ERROR: No detections.json files found in {reports_dir}")
+        print(f"ERROR: No detection reports found in {reports_dir}")
         return 2
 
     all_issues = []

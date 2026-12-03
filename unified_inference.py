@@ -7,6 +7,7 @@ import json
 import cv2
 from ultralytics import YOLO, RTDETR
 
+from inference_graph import DETECTIONS, read_report, report_path, save_graph
 from screening_assessment import assess_worker_ppe
 from reasoning_engine import (
     MACHINERY_CLASSES,
@@ -699,9 +700,9 @@ def main():
     parser.add_argument("--compare", action="store_true",
                         help="Compare two saved inference reports without loading models.")
     parser.add_argument("--yolo-report", type=Path,
-                        help="Saved YOLO11n detections.json report.")
+                        help="Saved YOLO11n inference report (GraphML or legacy JSON).")
     parser.add_argument("--rtdetr-report", type=Path,
-                        help="Saved RT-DETR-L detections.json report.")
+                        help="Saved RT-DETR-L inference report (GraphML or legacy JSON).")
     parser.add_argument("--conf", type=float, default=0.25)
     parser.add_argument("--imgsz", type=int, default=640)
     parser.add_argument(
@@ -772,18 +773,16 @@ def main():
         if not args.yolo_report or not args.rtdetr_report:
             parser.error("--compare requires both --yolo-report and --rtdetr-report.")
 
-        yolo_path = args.yolo_report.resolve()
-        rtdetr_path = args.rtdetr_report.resolve()
+        yolo_path = report_path(args.yolo_report.parent, args.yolo_report.name).resolve()
+        rtdetr_path = report_path(args.rtdetr_report.parent, args.rtdetr_report.name).resolve()
 
         if not yolo_path.is_file():
             parser.error(f"YOLO report not found: {yolo_path}")
         if not rtdetr_path.is_file():
             parser.error(f"RT-DETR report not found: {rtdetr_path}")
 
-        with yolo_path.open("r", encoding="utf-8") as file:
-            yolo_report = json.load(file)
-        with rtdetr_path.open("r", encoding="utf-8") as file:
-            rtdetr_report = json.load(file)
+        yolo_report = read_report(yolo_path)
+        rtdetr_report = read_report(rtdetr_path)
 
         if yolo_report.get("model_mode") != "yolo":
             parser.error("The YOLO report must come from a --model-mode yolo run.")
@@ -1340,7 +1339,7 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=False)
 
     image_output = output_dir / "unified_detections.jpg"
-    json_output = output_dir / "detections.json"
+    graph_output = output_dir / DETECTIONS
 
     if not cv2.imwrite(str(image_output), annotated):
         raise IOError(
@@ -1433,16 +1432,13 @@ def main():
         f"{validated_finding_count} finding(s)."
     )
 
-    json_output.write_text(
-        json.dumps(report, indent=4),
-        encoding="utf-8",
-    )
+    save_graph(graph_output, report)
 
     print("\nUnified inference completed.")
     print(f"Total selected detections: {len(selected_detections)}")
     print(f"Retained detections: {len(analysis_detections)}")
     print(f"Annotated image: {image_output}")
-    print(f"Detection report: {json_output}")
+    print(f"Detection report: {graph_output}")
 
 
 # ENTRY POINT

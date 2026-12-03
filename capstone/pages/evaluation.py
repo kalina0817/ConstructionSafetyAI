@@ -35,7 +35,7 @@ st.warning(
 
 st.markdown(
     "Upload the completed CSV file with the reviewers' labels. "
-    "Then select the folder containing the app's `detections.json` "
+    "Then select the folder containing the app's `detections.graphml` "
     "reports for those images."
 )
 

@@ -20,9 +20,16 @@ def _format_metric(value):
     return "Not available" if value is None else f"{value:.3f}"
 
 
-st.title("Research and testing")
+st.title("How we test")
 
 st.write("How well does the app spot a possible hazard, and when should it say it cannot tell?")
+st.table([
+    {"Result": "Correct alert", "How we count it": "An alert matches the worker and gear item, or the exact worker and machine, that the reviewer marked as a concern."},
+    {"Result": "False alert", "How we count it": "The app issues an alert for a check the reviewer marked clear of that concern."},
+    {"Result": "Missed concern", "How we count it": "The reviewer marks a concern and the app issues no matching alert. This includes concerns the app could not assess."},
+    {"Result": "Unclear case", "How we count it": "The reviewer cannot see enough to decide. Record the obstruction and leave the case out of accuracy scoring."},
+    {"Result": "Failed run", "How we count it": "Record a detection failure as a failed run. Count any retained alerts from a partial visual run and record that failure separately."},
+])
 st.subheader("How to make a fair comparison")
 st.markdown(
     "1. Choose photos the app has never trained on.\n"
@@ -66,7 +73,9 @@ with st.expander("How image labels are recorded", expanded=False):
         mime="text/csv",
     )
 
-st.header("Compare the app with a reviewer")
+st.header("Score broad concern categories by photo")
+st.write("This evaluation counts whether each photo contains either type of concern. "
+         "To score exact workers, gear, and machine pairs in the pilot, open Compare results.")
 
 st.warning(
     """
@@ -84,9 +93,8 @@ reports_dir_text = st.text_input(
     "Folder containing the detection reports",
     value=str(DEFAULT_REPORTS_DIR),
     help=(
-        "The folder must contain one current detections.json report "
-        "for each scenario. Older reports may not contain the required "
-        "safety assessment."
+        "Choose a folder with one completed report per labeled photo for the same method. "
+        "It can contain saved screening reports or earlier detection reports with safety findings."
     ),
 )
 
@@ -101,7 +109,7 @@ if st.button(
         reports_dir = (ROOT / reports_dir).resolve()
 
     if not reports_dir.is_dir():
-        st.error(f"Detection report folder not found: {reports_dir}")
+        st.error("The selected report folder could not be found.")
         st.stop()
 
     try:
@@ -134,7 +142,9 @@ if st.button(
             }
 
     except (OSError, ValueError, json.JSONDecodeError) as error:
-        st.error(f"Evaluation failed: {error}")
+        st.error("The evaluation could not read matching reports and labels.")
+        with st.expander("Technical details"):
+            st.text(str(error))
         st.stop()
 
     st.subheader("Results")
@@ -161,10 +171,14 @@ if st.button(
         )
 
     st.write("**Results for each safety category**")
+    categories = {"potential_missing_ppe": "Missing protective gear",
+                  "potential_worker_machinery_interaction": "Worker near a machine"}
 
     st.dataframe(
         [
-            {"Category": category, **values}
+            {"Concern": categories.get(category, category),
+             "Correct alerts": values["true_positive"], "False alerts": values["false_positive"],
+             "Missed concerns": values["false_negative"]}
             for category, values in report["categories"].items()
         ],
         hide_index=True,
@@ -172,25 +186,15 @@ if st.button(
         alt="AI results for each supported safety category",
     )
 
-    st.write("**How many labels were used or excluded?**")
-    st.json(report["annotation_summary"])
-
-    if "inter_rater_agreement" in report:
-        st.write("**How closely did the reviewers agree?**")
-        st.write(
-            "Cohen's kappa measures how closely two reviewers agreed, "
-            "after accounting for agreement that could happen by chance. "
-            "A value closer to 1 means stronger agreement. A value near "
-            "0 means little agreement beyond chance."
+    with st.expander("Technical details"):
+        st.write("Includes label coverage and reviewer agreement when two sets of labels are available.")
+        st.json(report, expanded=False)
+        st.download_button(
+            "Download evaluation results",
+            data=json.dumps(report, indent=2),
+            file_name="integrated_safety_evaluation.json",
+            mime="application/json",
         )
-        st.json(report["inter_rater_agreement"])
-
-    st.download_button(
-        "Download evaluation results",
-        data=json.dumps(report, indent=2),
-        file_name="integrated_safety_evaluation.json",
-        mime="application/json",
-    )
 
 st.caption(
     "Evaluation results depend on the quality and number of human labels. "

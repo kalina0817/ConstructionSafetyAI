@@ -2,6 +2,7 @@
 import json
 from datetime import datetime, timezone
 
+from inference_graph import DETECTIONS, read_report, report_path
 from pipeline_paths import resolve_run_folder
 from ppe_safety_rules import RECOMMENDATION_RULES
 
@@ -54,7 +55,7 @@ def main():
     run_folder = resolve_run_folder(
         "Generate cautious recommendations from reviewed findings."
     )
-    detections_file = run_folder / "detections.json"
+    detections_file = report_path(run_folder, DETECTIONS)
     worker_findings_file = run_folder / "worker_level_findings.json"
     adjudicated_file = run_folder / "adjudicated_findings.json"
     output_file = run_folder / "safety_reasoning.json"
@@ -65,8 +66,7 @@ def main():
                 f"Required report not found: {path}"
             )
 
-    with detections_file.open("r", encoding="utf-8") as file:
-        detection_report = json.load(file)
+    detection_report = read_report(detections_file)
     with worker_findings_file.open(
         "r", encoding="utf-8"
     ) as file:

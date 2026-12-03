@@ -1,11 +1,11 @@
 
-import json
 import tempfile
 from pathlib import Path
 
 import streamlit as st
 
 from construction_safety.inference import run_inference, save_run
+from construction_safety.inference_graph import DETECTIONS, graphml_bytes
 
 
 st.title("Check a construction site image")
@@ -625,9 +625,9 @@ if result:
 
     st.download_button(
         "Download screening report",
-        data=json.dumps(report, indent=2),
-        file_name="construction_safety_screening.json",
-        mime="application/json",
+        data=graphml_bytes(report),
+        file_name=DETECTIONS,
+        mime="application/xml",
     )
 
     st.caption(

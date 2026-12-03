@@ -353,7 +353,7 @@ def test_rejected_crop_with_two_unique_ppe_classes_rechecks_same_model(tmp_path)
 
 
 
-def test_head_detail_requires_agreement_with_worker_linked_evidence(tmp_path):
+def test_head_detail_preserves_visual_evidence_for_comparison_with_the_detector(tmp_path):
     import json
     from unittest.mock import patch
     from PIL import Image
@@ -370,8 +370,8 @@ def test_head_detail_requires_agreement_with_worker_linked_evidence(tmp_path):
              "ppe": {name: {"status": "u", "reason": "Obscured"} for name in PPE_ITEMS if name != "helmet"},
              "equipment_context": {"machine_identity": "no_machine_visible", "position": "no_identifiable_equipment",
                                    "reason": "No machine"}, "machinery": {}}
-    for appearance, expected in (("rigid_hard_hat", "present"), ("soft_cap", "unassessable")):
-        detail = {"appearance": appearance, "reason": "Closer view of head"}
+    for appearance, expected in (("rigid_hard_hat", "present"), ("soft_cap", "potentially_missing")):
+        detail = {"appearance": appearance, "reason": "Soft fabric cap" if appearance == "soft_cap" else "Rigid shell"}
         with patch("vision_language_reasoning.call_model", side_effect=[
             (json.dumps(value), {"elapsed_seconds": 1}) for value in (first, detail)
         ]) as model:
@@ -381,6 +381,45 @@ def test_head_detail_requires_agreement_with_worker_linked_evidence(tmp_path):
         assert list(record["raw_response"]) == ["w", "w_head_detail"]
         assert all(call.args[0] == "chosen" for call in model.call_args_list)
 
+
+
+def test_truncated_worker_response_recovers_ppe_and_machinery_independently(tmp_path):
+    import json
+    from unittest.mock import patch
+    from PIL import Image
+    from screening_assessment import PPE_ITEMS
+    from vision_language_reasoning import screen_worker_views
+
+    image = tmp_path / "worker.jpg"
+    Image.new("RGB", (64, 64)).save(image)
+    graph = {"nodes": [
+        {"object_id": "w", "object_category": "person", "box_xyxy": [1, 1, 40, 58]},
+        *({"object_id": f"m{i}", "object_category": "machinery", "box_xyxy": [35, 20, 60, 50]}
+          for i in range(3)),
+    ], "relationships": []}
+    gear = {"subject": "person", "headwear": {"appearance": "rigid_hard_hat", "reason": "Rigid shell"},
+            "ppe": {item: {"status": "u", "reason": "Obscured"} for item in PPE_ITEMS if item != "helmet"}}
+    judgment = {"machine_identity": "construction_vehicle", "body_support": "independent_surface",
+                "position": "in_same_scene_as", "decision": "not_supported",
+                "visual_evidence": "Worker stands separately", "limitation": "Distance unknown"}
+    meta = {"elapsed_seconds": 1}
+    record = {}
+    with patch("vision_language_reasoning.call_model", side_effect=[
+        ('{"subject":', {**meta, "eval_count": 2048}),
+        (json.dumps(gear), meta),
+        RuntimeError("First machinery group failed"),
+        (json.dumps({"subject": "person", "machinery": {"w__m2": judgment}}), meta),
+    ]) as model:
+        screen_worker_views(image, graph, "selected-model", record)
+
+    assert record["status"] == "PARTIAL"
+    assert record["output_limit_retries"]["w"]
+    assert record["analysis"]["worker_ppe"][0]["status"] == "present"
+    assert record["analysis"]["ppe_diagnostics"]["w"]["helmet"]["view"] == "w_ppe_retry"
+    assert set(record["analysis"]["machinery_assessments"]) == {"w__m2"}
+    assert "w_machinery_retry_1" in record["view_issues"]
+    assert all(call.args[0] == "selected-model" for call in model.call_args_list)
+    assert len({call.args[1] for call in model.call_args_list}) == 1
 
 
 def test_on_machine_requires_matching_body_support():

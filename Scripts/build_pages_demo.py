@@ -6,6 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from inference_graph import DETECTIONS, read_report
 from screening_assessment import assess_worker_ppe
 
 def read(path):
@@ -20,7 +21,7 @@ def main():
     for number in range(1, 13):
         photo = f"Photo_{number:02d}"
         baseline = study / "evaluation/yolo11n_rules_baseline" / photo
-        detection = read(baseline / "detections.json")
+        detection = read_report(baseline / DETECTIONS)
         assert set(detection["model_selection"].values()) == {"YOLO11n"}
         graph = detection["scene_graph"]
         results = {}

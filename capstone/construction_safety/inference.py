@@ -1,7 +1,7 @@
 
 from datetime import datetime, timezone
 import hashlib
-import json
+from .inference_graph import DETECTIONS, save_graph
 import math
 from pathlib import Path
 
@@ -1021,11 +1021,8 @@ def save_run(report, output_root=None):
     run_folder = output_root / timestamp
     run_folder.mkdir(parents=False, exist_ok=False)
 
-    report_path = run_folder / "detections.json"
+    report_path = run_folder / DETECTIONS
 
-    report_path.write_text(
-        json.dumps(report, indent=2),
-        encoding="utf-8",
-    )
+    save_graph(report_path, report)
 
     return run_folder, report_path

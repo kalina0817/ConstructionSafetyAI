@@ -7,6 +7,7 @@ import csv
 import json
 import re
 import time
+import sys
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -17,6 +18,9 @@ from PIL import Image
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from inference_graph import DETECTIONS, read_report, report_path
 
 IMAGE_DIR = (
     ROOT / "research"
@@ -170,7 +174,7 @@ def validate_inputs(image_ids: list[str]) -> None:
     for image_id in image_ids:
         image_path = IMAGE_DIR / image_id
         detector_path = (
-            DETECTOR_DIR / Path(image_id).stem / "detections.json"
+            report_path(DETECTOR_DIR / Path(image_id).stem, DETECTIONS)
         )
 
         if not image_path.is_file():
@@ -204,11 +208,10 @@ def validate_inputs(image_ids: list[str]) -> None:
 
 def load_detector_evidence(image_id: str) -> dict[str, Any]:
     path = (
-        DETECTOR_DIR / Path(image_id).stem / "detections.json"
+        report_path(DETECTOR_DIR / Path(image_id).stem, DETECTIONS)
     )
 
-    with path.open("r", encoding="utf-8") as file:
-        report = json.load(file)
+    report = read_report(path)
 
     source_detections = report.get(
         "analysis_detections",

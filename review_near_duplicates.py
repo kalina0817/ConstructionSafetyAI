@@ -5,6 +5,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from inference_graph import DETECTIONS, read_report, report_path
+
 import streamlit as st
 
 
@@ -52,18 +54,18 @@ def save_json(path, data):
 
 
 def build_adjudicated_report(run_folder):
-    detections_file = run_folder / "detections.json"
+    detections_file = report_path(run_folder, DETECTIONS)
     review_file = run_folder / "human_review.json"
     output_file = run_folder / "adjudicated_findings.json"
 
-    detections_report = load_json(detections_file)
+    detections_report = read_report(detections_file)
     review_report = load_json(review_file)
 
     review_source = Path(
         review_report.get("source_report", "")
     ).resolve()
 
-    if review_source != detections_file.resolve():
+    if review_source.with_suffix(".graphml") != detections_file.resolve().with_suffix(".graphml"):
         raise ValueError(
             "Human review references a different detection report."
         )
@@ -154,11 +156,11 @@ def containment_ratio(inner_box, outer_box):
 
 
 def associate_worker_findings(run_folder, adjudicated):
-    detections_file = run_folder / "detections.json"
+    detections_file = report_path(run_folder, DETECTIONS)
     adjudicated_file = run_folder / "adjudicated_findings.json"
     output_file = run_folder / "worker_level_findings.json"
 
-    detection_report = load_json(detections_file)
+    detection_report = read_report(detections_file)
     detections = detection_report.get("detections", [])
 
     people = [
@@ -527,7 +529,7 @@ run_folder_value = st.session_state.run_folder
 if run_folder_value:
     run_folder = Path(run_folder_value)
 
-    report_file = run_folder / "detections.json"
+    report_file = report_path(run_folder, DETECTIONS)
     annotated_file = run_folder / "unified_detections.jpg"
     review_file = run_folder / "human_review.json"
     adjudicated_file = run_folder / "adjudicated_findings.json"
@@ -541,7 +543,7 @@ if run_folder_value:
         st.error("The detection report is missing.")
         st.stop()
 
-    report = load_json(report_file)
+    report = read_report(report_file)
 
     col1, col2, col3 = st.columns(3)
 

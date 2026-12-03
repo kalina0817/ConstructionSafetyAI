@@ -17,6 +17,7 @@ from PIL import Image, ImageDraw, ImageOps
 from screening_assessment import (
     PPE_ITEMS,
     SCREENING_SYSTEM_PROMPT,
+    validate_visual_gear,
     parse_visual_screening_output,
 )
 
@@ -31,6 +32,10 @@ MODELS = {
 PROMPT_VERSION = "reasoning_comparison_v4_3_five_ppe_legacy_compatible"
 MAX_IMAGE_DIMENSION = 1600
 IMAGE_JPEG_QUALITY = 88
+
+
+class VisualServiceUnavailable(RuntimeError):
+    """The selected model cannot take any requests during this run."""
 
 CATEGORIES = (
     "potential_missing_ppe",
@@ -224,7 +229,7 @@ def encode_image(image_path: Path) -> str:
     """Resize and encode the original image for Ollama."""
 
     with Image.open(image_path) as original:
-        image = original.convert("RGB")
+        image = ImageOps.exif_transpose(original).convert("RGB")
         image.thumbnail(
             (MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION),
             Image.Resampling.LANCZOS,
@@ -707,7 +712,7 @@ def grounded_position(observation):
     return position
 
 
-def focused_worker_view(image, box, machine_boxes):
+def focused_worker_view(image, box, machine_boxes, *, padding=0, view_details=None, bottom_padding=None):
     """Keep one unmodified worker crop beside a marked full-scene view."""
     x1, y1, x2, y2 = (round(v) for v in box)
     x1, y1 = max(0, x1), max(0, y1)
@@ -720,7 +725,14 @@ def focused_worker_view(image, box, machine_boxes):
         pen.rectangle(tuple(bounds), outline="orange", width=2)
         pen.text((bounds[0]+2, bounds[1]+2), str(number), fill="white", stroke_width=1, stroke_fill="black")
     pen.rectangle((x1, y1, x2-1, y2-1), outline="cyan", width=2)
-    crop = image.crop((x1, y1, x2, y2))
+    width, height = x2 - x1, y2 - y1
+    dx, dy = round(width * padding), round(height * padding)
+    bottom = dy if bottom_padding is None else round(height * bottom_padding)
+    crop_box = (max(0, x1-dx), max(0, y1-dy), min(image.width, x2+dx), min(image.height, y2+bottom))
+    crop = image.crop(crop_box)
+    if view_details is not None:
+        view_details.update(target_box_xyxy=[x1, y1, x2, y2], crop_box_xyxy=list(crop_box),
+                            native_crop_size=list(crop.size), photo_size=list(image.size))
     context = ImageOps.contain(scene, (640, 560))
     detail = ImageOps.contain(crop, (360, 560))
     board = Image.new("RGB", (context.width + detail.width + 6, max(context.height, detail.height)), "black")
@@ -729,6 +741,9 @@ def focused_worker_view(image, box, machine_boxes):
     buffer = BytesIO()
     board.save(buffer, "JPEG", quality=IMAGE_JPEG_QUALITY)
     return base64.b64encode(buffer.getvalue()).decode("ascii")
+
+
+SCREENING_OUTPUT_TOKENS = 2048
 
 
 def worker_response_format(pair_ids):
@@ -740,153 +755,321 @@ def worker_response_format(pair_ids):
         return {"type": "string", "enum": list(values)}
 
     reason = {"type": "string", "minLength": 1, "maxLength": 160}
-    item = fields({"status": choice(["p", "m", "u"]), "reason": reason})
+    visibility = choice(["clear", "obscured", "outside_photo", "outside_crop", "too_small", "unclear"])
+    item = fields({"status": choice(["p", "m", "u"]), "visibility": visibility, "reason": reason})
     spatial = {"machine_identity": choice(MACHINE_IDENTITIES), "body_support": choice(BODY_SUPPORT),
                "position": choice(POSITION_RELATION)}
     pair = fields({**spatial, "decision": choice(
         ["supported", "not_supported", "unassessable"]), "visual_evidence": reason, "limitation": reason})
     return fields({"subject": choice(["person", "not_person", "unclear"]),
-                   "headwear": fields({"appearance": choice(HEADWEAR_STATUS), "reason": reason}),
+                   "headwear": fields({"appearance": choice(HEADWEAR_STATUS), "visibility": visibility, "reason": reason}),
                    "ppe": fields({name: item for name in PPE_ITEMS if name != "helmet"}),
                    "equipment_context": fields({**spatial, "reason": reason}),
                    "machinery": fields({pair_id: pair for pair_id in pair_ids})})
 
 
-def read_worker_observations(raw, worker, pair_ids):
-    data = json.loads(raw)
-    subject = data["subject"]
-    if subject not in ("person", "not_person", "unclear") or set(data["machinery"]) != set(pair_ids):
-        raise ValueError("Unexpected worker identity or machinery pairs in model response.")
-    head = data["headwear"]
-    entries = [[HEADWEAR_STATUS[head["appearance"]], head["reason"]]]
-    entries.extend([data["ppe"][name]["status"], data["ppe"][name]["reason"]]
-                   for name in PPE_ITEMS if name != "helmet")
-    context = data["equipment_context"]
-    context["position"] = grounded_position(context)
-    if not context["reason"].strip():
-        raise ValueError("Invalid scene-context observation.")
+def read_worker_observations(raw, worker, pair_ids, view=None):
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.IGNORECASE)
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise ValueError("Expected a worker response object.")
+    subject = data.get("subject", "unclear")
+    if subject not in ("person", "not_person", "unclear"):
+        subject = "unclear"
+    statuses = {"p": "present", "m": "potentially_missing", "u": "unassessable"}
+    raw_head = data.get("headwear")
+    head = raw_head if isinstance(raw_head, dict) else {}
+    appearance = head.get("appearance")
+    if not isinstance(appearance, str):
+        appearance = None
+    raw_ppe = data.get("ppe")
+    ppe = raw_ppe if isinstance(raw_ppe, dict) else {}
+    rows, diagnostics = [], {}
+    for item in PPE_ITEMS:
+        entry = (({**head, "status": HEADWEAR_STATUS.get(appearance)} if isinstance(raw_head, dict) else raw_head)
+                 if item == "helmet" else ppe.get(item) if isinstance(raw_ppe, dict) else raw_ppe)
+        diagnostics[item] = {"raw_entry": entry, "issue": "missing_response" if entry is None else "invalid_response"}
+        if subject != "person":
+            diagnostics[item]["issue"] = "worker_identity_unclear"
+            rows.append({"worker": worker, "item": item, "status": "unassessable",
+                         "issue": "worker_identity_unclear",
+                         "visual_basis": "The visual check could not identify the target worker."})
+            continue
+        if not isinstance(entry, dict):
+            continue
+        status, reason = entry.get("status"), entry.get("reason")
+        if not isinstance(status, str) or status not in statuses or not isinstance(reason, str) or not reason.strip():
+            continue
+        status, issue = validate_visual_gear(item, statuses[status], reason.strip())
+        visibility = entry.get("visibility")
+        if visibility in ("obscured", "outside_crop", "outside_photo", "too_small", "unclear"):
+            status = "unassessable"
+            issue = visibility
+            if issue == "outside_photo":
+                issue = "visibility_unclear"
+                if view and "crop_box_xyxy" in view:
+                    x1, y1, x2, y2 = view["crop_box_xyxy"]
+                    w, h = view["photo_size"]
+                    if (item == "boots" and y2 == h or item in ("helmet", "eye_protection") and y1 == 0
+                            or item in ("gloves", "high_visibility_vest") and (x1 == 0 or x2 == w)):
+                        issue = "outside_photo"
+        row = {"worker": worker, "item": item, "status": status, "visual_basis": reason.strip(),
+               "issue": issue, "visibility": visibility}
+        if item == "helmet":
+            row["appearance"] = appearance
+        rows.append(row)
+        diagnostics[item].update(issue=issue, parsed_status=status)
+    context = {"machine_identity": "identity_unclear", "position": "unclear",
+               "reason": "The model supplied no usable overall machine observation."}
+    if subject == "person":
+        try:
+            entry = data["equipment_context"]
+            if isinstance(entry["reason"], str) and entry["reason"].strip():
+                context = {**entry, "position": grounded_position(entry)}
+        except (KeyError, ValueError, TypeError):
+            pass
+
     pairs = {}
-    for pair_id, judgment in data["machinery"].items():
-        position = grounded_position(judgment)
-        judgment.pop("position")
-        if position == "no_identifiable_equipment":
-            judgment["decision"] = "not_supported"
-        elif position == "unclear" and judgment["decision"] == "supported":
-            judgment["decision"] = "unassessable"
-        pairs[pair_id] = {**judgment, "visible_relation": POSITION_RELATION[position]}
-    if subject != "person":
-        basis = "The close-up does not establish an identifiable worker."
-        entries = [["u", basis] for _ in PPE_ITEMS]
-        context = {"machine_identity": "identity_unclear", "position": "unclear", "reason": basis}
-        for judgment in pairs.values():
-            judgment.update(body_support="not_visible", visible_relation="unclear", decision="unassessable", visual_evidence=basis,
-                            limitation="A worker-specific relation requires an identifiable worker.")
-    analysis = parse_visual_screening_output(json.dumps({"ppe": {worker: entries}, "machinery": pairs}))
-    if len(analysis["worker_ppe"]) != len(PPE_ITEMS):
-        raise ValueError("Incomplete worker PPE observations.")
-    return analysis, {"worker": worker, "subject": subject, **context}
+    raw_pairs = data.get("machinery")
+    for pair_id in pair_ids:
+        try:
+            judgment = dict(raw_pairs[pair_id])
+            position = grounded_position(judgment)
+            judgment.pop("position")
+            if position == "no_identifiable_equipment":
+                judgment["decision"] = "not_supported"
+            elif position == "unclear":
+                judgment["decision"] = "unassessable"
+            judgment["visible_relation"] = POSITION_RELATION[position]
+            if subject != "person":
+                judgment.update(body_support="not_visible", visible_relation="unclear", decision="unassessable",
+                                visual_evidence="The model could not identify the worker.",
+                                limitation="The worker must be visible to assess the pair.")
+            pairs.update(parse_visual_screening_output(json.dumps(
+                {"ppe": {}, "machinery": {pair_id: judgment}}
+            ))["machinery_assessments"])
+        except (KeyError, ValueError, TypeError):
+            continue
+    return {"worker_ppe": rows, "machinery_assessments": pairs, "ppe_diagnostics": diagnostics}, {"worker": worker, "subject": subject, **context}
 
 
-def screen_worker_views(image_path, graph, model, record):
+def screen_worker_views(image_path, graph, model, record, progress=None, view_folder=None):
     nodes = {node["object_id"]: node for node in graph["nodes"]}
     workers = [node for node in nodes.values() if node["object_category"] == "person"]
-    analysis = {"worker_ppe": [], "machinery_assessments": {}, "worker_context": []}
-    raw_outputs = {}
-    timings = {}
-    if not workers:
-        # Keep model selection and availability verifiable on empty detector graphs.
-        raw, meta = call_model(model, encode_image(image_path),
-            "There are no worker candidates. Return an empty JSON object.", screening=True,
-            response_format={"type": "object", "properties": {}, "additionalProperties": False})
-        if json.loads(raw) != {}:
-            raise ValueError("Unexpected response for an empty worker graph.")
-        raw_outputs["scene"], timings["scene"] = raw, meta
+    machines = [node for node in nodes.values() if node["object_category"] == "machinery"]
+    near = {(edge["source_id"], edge["target_id"]): edge for edge in graph["relationships"]
+            if edge["predicate"] == "near_machinery_in_image"}
     owners = {}
     for edge in graph["relationships"]:
         if edge["predicate"] == "inside_person_bbox":
             owners.setdefault(edge["source_id"], set()).add(edge["target_id"])
+
+    analysis = {"worker_ppe": [], "machinery_assessments": {}, "worker_context": [], "ppe_diagnostics": {}}
+    analysis["ppe_diagnostics"] = {
+        worker["object_id"]: {item: {"issue": "not_attempted"} for item in PPE_ITEMS}
+        for worker in workers
+    }
+    raw_outputs, timings, issues = {}, {}, {}
+    views = {}
+    record.update(analysis=analysis, raw_response=raw_outputs, view_issues=issues, sent_views=views)
+
+    def ask(key, view, prompt, schema, details):
+        views[key] = {**details, "prompt": prompt}
+        if view_folder is not None:
+            view_folder.mkdir(parents=True, exist_ok=True)
+            target = view_folder / f"{key}.jpg"
+            target.write_bytes(base64.b64decode(view))
+            views[key]["image_path"] = str(target)
+        raw, meta = call_model(model, view, prompt, screening=True, response_format=schema)
+        raw_outputs[key], timings[key] = raw, meta
+        return raw
+
+    def recover_worker(worker, view, details, ppe_prompt, pairs):
+        key = worker + "_ppe_retry"
+        try:
+            raw = ask(key, view, ppe_prompt + " Check PPE and overall equipment position only. "
+                      "Use short phrases of up to eight words for each reason.",
+                      worker_response_format([]), details)
+            observations, context = read_worker_observations(raw, worker, [], details)
+        except VisualServiceUnavailable:
+            raise
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError, requests.RequestException) as error:
+            issues[key] = f"{type(error).__name__}: {error}"
+            observations = {"worker_ppe": [], "machinery_assessments": {}, "ppe_diagnostics": {
+                item: {"issue": "invalid_response" if key in raw_outputs else "view_failed"} for item in PPE_ITEMS
+            }}
+            context = None
+        for diagnostic in observations["ppe_diagnostics"].values():
+            diagnostic["view"] = key
+
+        for first in range(0, len(pairs), 2):
+            group = pairs[first:first + 2]
+            ids = [pair_id for _, pair_id, _ in group]
+            schema = worker_response_format(ids)
+            properties = schema["properties"]
+            schema["properties"] = {name: properties[name] for name in ("subject", "machinery")}
+            schema["required"] = list(schema["properties"])
+            key = f"{worker}_machinery_retry_{first // 2 + 1}"
+            try:
+                raw = ask(key, view,
+                          "Use the cyan box in the left view and the matching worker crop on the right. "
+                          "Assess only the specified orange boxes. Assess each separately using visible evidence. "
+                          "Do not infer movement or physical distance. Use up to eight words per evidence or limitation. "
+                          f"Orange label, pair ID, passed photo proximity rule: {group}. " + SUPPORT_PROMPT,
+                          schema, details)
+                parsed, _ = read_worker_observations(raw, worker, ids, details)
+                observations["machinery_assessments"].update(parsed["machinery_assessments"])
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, requests.RequestException) as error:
+                issues[key] = f"{type(error).__name__}: {error}"
+        return observations, context
+
     with Image.open(image_path) as original:
-        image = original.convert("RGB")
-        for node in workers:
+        image = ImageOps.exif_transpose(original).convert("RGB")
+        for index, node in enumerate(workers, 1):
+            if progress is not None:
+                progress(index, len(workers))
             worker = node["object_id"]
-            edges = [e for e in graph["relationships"] if e["predicate"] == "near_machinery_in_image"
-                     and e["source_id"] == worker]
-            ids = [e["relationship_id"] for e in edges]
-            targets = [nodes[e["target_id"]] for e in edges]
-            view = focused_worker_view(image, node["box_xyxy"], [n["box_xyxy"] for n in targets])
-            prompt = (
-                "Two views of ONE photo. Left: scene with cyan target box. Right: enlarged pixels inside that box. "
-                "Assess ONLY the target. If the crop is machine parts or background, select not_person. "
-                "Identify headwear appearance: a rigid protective shell, a soft cloth cap, a bare head, or unclear. "
-                "For vest, gloves, boots and eye protection use p visibly present, m inspectable area with visible "
-                "evidence of absence, u obscured, cropped or ambiguous. For equipment_context describe the person's "
-                "physical position relative to visible equipment anywhere in the scene, even without an orange box. "
-                "First identify a construction vehicle or powered work machine by visible physical features. A table, bench, work platform, wood or handheld tool alone is not machinery. If identity is unclear, abstain. "
-                "For each numbered orange candidate identify the physical position relative to that specific object, "
-                "then independently decide whether a visible configuration supports potential hazardous exposure. "
-                "Sitting or proximity alone does not establish that exposure. Never infer motion or real distance. "
-                "Give short phrases with directly visible evidence. Orange box numbers and corresponding pair IDs: "
-                + str(dict(enumerate(ids, 1))) + ". " + SUPPORT_PROMPT
+            checks = analysis["ppe_diagnostics"][worker]
+            edges = [near.get((worker, machine["object_id"])) for machine in machines]
+            ids = [edge["relationship_id"] if edge else f"{worker}__{machine['object_id']}"
+                   for edge, machine in zip(edges, machines)]
+            linked = [nodes[obj] for obj, people in owners.items() if people == {worker}]
+            boxes = [machine["box_xyxy"] for machine in machines]
+            schema = worker_response_format(ids)
+            ppe_prompt = (
+                "Two views of ONE photo. Left: complete scene with the target outlined in cyan. "
+                "Right: target with a small margin. Use the cyan box on the left to identify the same person. "
+                "Assess each gear item independently from its own body area. Identify a rigid hard hat, bare head, "
+                "or soft cap using actual appearance. For vest, gloves, boots and eye protection, use p for visible "
+                "gear, m only when the relevant body area is visible and shows absence, or u for unclear. "
+                "Report visibility separately for each item. Distinguish hidden in the scene, outside the crop, and outside the photo. "
+                "Name what is visible, such as hair or a fabric cap, or say what actually hides the body part. "
+                "A white tank top, plain shirt or other ordinary clothing is not a safety vest. A cap is not a bare head. "
+                "Never infer absence from a missing detection. "
+                "Name visible details such as exposed fingers or a fabric brim. Detector hints may be wrong. "
+                f"Worker-linked gear hints (class, original box): {[(n['class_name'], n.get('box_xyxy')) for n in linked]}. "
             )
-            raw, meta = call_model(model, view, prompt, screening=True, response_format=worker_response_format(ids))
-            raw_outputs[worker], timings[worker] = raw, meta
-            record["raw_response"], record["metadata"] = raw_outputs, timings
-            observations, context = read_worker_observations(raw, worker, ids)
-            # Recheck a rejected subject when distinct, exclusively linked PPE classes
-            # independently suggest that a person is present. Keep both model responses.
-            if context["subject"] != "person":
-                linked_classes = {nodes[obj]["class_name"] for obj, people in owners.items()
-                                  if people == {worker} and nodes[obj]["object_category"] == "ppe_prediction"}
-                if len(linked_classes) >= 2:
-                    retry_prompt = (
-                        f"Inspect ONE original photo. Assess only the subject in xyxy {node['box_xyxy']} "
-                        f"of original size {image.size}. Determine whether a person is visible there. "
-                        "Classify actual headwear and PPE from visible features. Use u for obscured items. "
-                        "Identify powered machinery before describing the subject's physical position. "
-                        "For a candidate pair judge hazardous exposure separately from position. "
-                        f"Pair IDs and machine boxes: {dict(zip(ids, [n['box_xyxy'] for n in targets]))}. "
-                        "Return the requested schema with short evidence phrases. " + SUPPORT_PROMPT
-                    )
-                    retry_raw, retry_meta = call_model(model, encode_image(image_path), retry_prompt,
-                        screening=True, response_format=worker_response_format(ids))
-                    key = worker + "_original_view"
-                    raw_outputs[key], timings[key] = retry_raw, retry_meta
-                    observations, context = read_worker_observations(retry_raw, worker, ids)
-                    context["identity_check"] = "Original photo rechecked after the crop and linked PPE disagreed."
-            if context["subject"] == "person":
-                head_nodes = [nodes[obj] for obj, people in owners.items() if people == {worker}
-                              and nodes[obj]["class_name"].lower() in ("helmet", "safety helmet", "no_helmet")
-                              and nodes[obj].get("box_xyxy")]
-                helmet = next(row for row in observations["worker_ppe"] if row["item"] == "helmet")
+            pairs = [(i, key, edge is not None) for i, (key, edge) in enumerate(zip(ids, edges), 1)]
+            prompt = ppe_prompt + (
+                "For each orange box assess this worker and that machine independently. Separate visible position "
+                "from exposure. Do not infer movement, physical distance or site rules. "
+                f"Orange label, pair ID, passed photo proximity rule: {pairs}. "
+                + SUPPORT_PROMPT
+            )
+            details = {}
+            try:
+                view = focused_worker_view(image, node["box_xyxy"], boxes, padding=0.12,
+                                           bottom_padding=0.75, view_details=details)
+            except (OSError, ValueError, TypeError) as error:
+                issues[worker] = f"Crop failed: {error}"
+                for check in checks.values():
+                    check["issue"] = "bad_crop"
+                continue
+            try:
+                raw = ask(worker, view, prompt, schema, details)
+                try:
+                    observations, context = read_worker_observations(raw, worker, ids, details)
+                except json.JSONDecodeError:
+                    meta = timings[worker]
+                    if (meta.get("done_reason") != "length"
+                            and meta.get("eval_count") != SCREENING_OUTPUT_TOKENS):
+                        raise
+                    record.setdefault("output_limit_retries", {})[worker] = {
+                        "reason": "The response ended before its JSON was complete.",
+                        "retry": "PPE and smaller groups of worker–machine pairs",
+                    }
+                    observations, context = recover_worker(worker, view, details, ppe_prompt + SUPPORT_PROMPT, pairs)
+            except VisualServiceUnavailable as error:
+                issues[worker] = str(error)
+                record["service_unavailable"] = True
+                for check in checks.values():
+                    check["issue"] = "view_failed"
+                break
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, requests.RequestException) as error:
+                issues[worker] = f"{type(error).__name__}: {error}"
+                for check in checks.values():
+                    check["issue"] = "invalid_response" if worker in raw_outputs else "view_failed"
+                continue
+
+            detector_score = node.get("confidence") or 0
+            linked_classes = {n["class_name"] for n in linked}
+            if context and context["subject"] != "person" and (detector_score >= 0.5 or len(linked_classes) >= 2):
+                key = worker + "_original_view"
+                try:
+                    retry = ask(key, encode_image(image_path),
+                                f"Original image size {image.size}. Inspect worker box {node['box_xyxy']}. "
+                                f"Machine boxes by pair ID: {dict(zip(ids, boxes))}. "
+                                "First say whether that box shows a person or body parts from a person. "
+                                "A seated or partially hidden person still counts as a person. "
+                                "Use actual pixels for each independent PPE item and machine pair. "
+                                "For obscured PPE describe what hides the body area. " + SUPPORT_PROMPT, schema, {"photo_size": list(image.size), "target_box_xyxy": node["box_xyxy"]})
+                    revised, revised_context = read_worker_observations(retry, worker, ids)
+                    if revised_context["subject"] == "person":
+                        observations, context = revised, revised_context
+                        for diagnostic in observations["ppe_diagnostics"].values():
+                            diagnostic["view"] = key
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError, requests.RequestException) as error:
+                    issues[key] = f"{type(error).__name__}: {error}"
+
+            helmet = next((row for row in observations["worker_ppe"] if row["item"] == "helmet"), None)
+            head_nodes = [n for n in linked if n["class_name"].lower() in ("helmet", "safety helmet", "no_helmet")
+                          and n.get("box_xyxy")]
+            head_box = None
+            if context and context["subject"] == "person":
                 if len(head_nodes) == 1:
-                    head_node = head_nodes[0]
-                    expected = "potentially_missing" if head_node["class_name"].lower() == "no_helmet" else "present"
-                    if helmet["status"] != expected:
-                        x1, y1, x2, y2 = head_node["box_xyxy"]
-                        margin = max(2, round(max(x2-x1, y2-y1) * 0.35))
-                        head_view = focused_worker_view(image, (x1-margin, y1-margin, x2+margin, y2+margin), [])
-                        prompt = ("Look at the close-up on the right, and use the left scene only for context. "
-                                  "What is actually on this head? A rigid construction hard hat has a hard shell. "
-                                  "A soft cloth cap has fabric. Choose other_or_unclear if you cannot tell. "
-                                  "Describe its visible shape or material. Ignore whether PPE is required.")
-                        head_schema = worker_response_format([])["properties"]["headwear"]
-                        raw_head, meta_head = call_model(model, head_view, prompt, screening=True,
-                                                        response_format=head_schema)
-                        key = worker + "_head_detail"
-                        raw_outputs[key], timings[key] = raw_head, meta_head
-                        detail = json.loads(raw_head)
-                        detail_status = {"p": "present", "m": "potentially_missing", "u": "unassessable"}[
-                            HEADWEAR_STATUS[detail["appearance"]]]
-                        if not detail["reason"].strip():
-                            raise ValueError("The headwear detail check returned no visible basis.")
-                        helmet["status"] = detail_status if detail_status == expected else "unassessable"
-                        helmet["visual_basis"] = "Head detail: " + detail["reason"].strip()
+                    head = head_nodes[0]
+                    expected = "potentially_missing" if head["class_name"].lower() == "no_helmet" else "present"
+                    if helmet is None or helmet["status"] != expected:
+                        head_box = head["box_xyxy"]
+                elif (not head_nodes and helmet and helmet["status"] == "unassessable"
+                      and detector_score >= 0.50 and node["box_xyxy"][2] - node["box_xyxy"][0] >= 48):
+                    x1, y1, x2, y2 = node["box_xyxy"]
+                    head_box = [x1, y1, x2, y1 + round((y2 - y1) * 0.33)]
+            if head_box is not None:
+                key = worker + "_head_detail"
+                try:
+                    x1, y1, x2, y2 = head_box
+                    margin = max(2, round(max(x2-x1, y2-y1) * 0.35))
+                    detail_view = {}
+                    view = focused_worker_view(image, (x1-margin, y1-margin, x2+margin, y2+margin), [],
+                                               view_details=detail_view)
+                    head_schema = schema["properties"]["headwear"]
+                    head_raw = ask(key, view, "Inspect only the matching worker’s head in the right crop. Identify a rigid "
+                                   "hard hat, soft cap, or bare head. Describe a rigid shell, cloth brim, or visible hair. If none can be identified return unclear.",
+                                   head_schema, detail_view)
+                    detail = json.loads(head_raw)
+                    parsed, _ = read_worker_observations(
+                        json.dumps({"subject": "person", "headwear": detail}), worker, [], detail_view
+                    )
+                    revised_head = parsed["worker_ppe"][0] if parsed["worker_ppe"] else None
+                    if revised_head and revised_head["status"] != "unassessable":
+                        if helmet is None:
+                            observations["worker_ppe"].append(revised_head)
+                        else:
+                            helmet.update(revised_head)
+                        observations["ppe_diagnostics"]["helmet"] = {
+                            **parsed["ppe_diagnostics"]["helmet"], "view": key,
+                        }
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError, requests.RequestException) as error:
+                    issues[key] = f"{type(error).__name__}: {error}"
+            if len(observations["worker_ppe"]) < len(PPE_ITEMS) or len(observations["machinery_assessments"]) < len(ids):
+                issues[worker] = "The model omitted or returned invalid data for one or more individual checks."
+            checks.update({item: {"view": worker, **diagnostic}
+                           for item, diagnostic in observations["ppe_diagnostics"].items()})
             analysis["worker_ppe"].extend(observations["worker_ppe"])
             analysis["machinery_assessments"].update(observations["machinery_assessments"])
-            analysis["worker_context"].append(context)
-    record.update(analysis=analysis, raw_response=raw_outputs, metadata={
-        "views": timings, "elapsed_seconds": round(sum(view["elapsed_seconds"] for view in timings.values()), 3),
-    })
+            if context:
+                analysis["worker_context"].append(context)
+    record["metadata"] = {"views": timings, "elapsed_seconds": round(
+        sum(view["elapsed_seconds"] for view in timings.values()), 3)}
+    if issues and not (analysis["worker_context"] or analysis["machinery_assessments"]):
+        record.update(status="ERROR", error="The visual model returned no usable worker views.")
+    elif issues:
+        record.update(status="PARTIAL", error="One or more visual checks could not be read.")
+    elif not workers:
+        record.update(status="SKIPPED", error=None)
 
 
 def ensure_local_ollama(model: str) -> None:
@@ -904,7 +1087,9 @@ def ensure_local_ollama(model: str) -> None:
             if candidate.is_file():
                 executable = str(candidate)
         if not executable:
-            raise RuntimeError(f"Ollama is offline and its executable could not be found. Start Ollama to run {model}.")
+            raise VisualServiceUnavailable(
+                f"Ollama is offline and its executable could not be found. Start Ollama to run {model}."
+            )
 
         subprocess.Popen(
             [executable, "serve"],
@@ -921,7 +1106,17 @@ def ensure_local_ollama(model: str) -> None:
             return
         except (requests.ConnectionError, requests.Timeout):
             time.sleep(0.5)
-    raise RuntimeError(f"Ollama did not become ready at {version_url}. Start Ollama and retry {model}.")
+    raise VisualServiceUnavailable(f"Ollama did not become ready at {version_url}. Start Ollama and retry {model}.")
+
+
+def model_request_settings(model, response_format=None):
+    """Return the exact inference options used by the app's local client."""
+    settings = {"options": {"temperature": 0, "seed": 42,
+                            "num_ctx": 4096 if response_format else 8192, "num_predict": SCREENING_OUTPUT_TOKENS}}
+    if "qwen3-vl" in model.lower():
+        settings["think"] = False
+        settings["options"]["num_gpu"] = 0
+    return settings
 
 
 def call_model(
@@ -931,10 +1126,11 @@ def call_model(
     *,
     screening: bool = False,
     response_format=None,
+    system_prompt=None,
 ) -> tuple[str, dict[str, Any]]:
     """Call Ollama using the v4.2 experiment settings."""
 
-    system_prompt = SCREENING_SYSTEM_PROMPT if screening else SYSTEM_PROMPT
+    system_prompt = system_prompt or (SCREENING_SYSTEM_PROMPT if screening else SYSTEM_PROMPT)
     payload = {
         "model": model,
         "messages": [
@@ -947,16 +1143,8 @@ def call_model(
         ],
         "stream": screening,
         "format": response_format or "json",
-        "options": {
-            "temperature": 0,
-            "seed": 42,
-            "num_ctx": 4096 if response_format else 8192,
-            "num_predict": 2048,
-        },
+        **model_request_settings(model, response_format),
     }
-
-    if "qwen3-vl" in model.lower():
-        payload["think"] = False
 
     if screening:
         ensure_local_ollama(model)
@@ -965,6 +1153,8 @@ def call_model(
 
     try:
         with requests.post(OLLAMA_URL, json=payload, stream=screening, timeout=(5, 900)) as response:
+            if screening and response.status_code == 404:
+                raise VisualServiceUnavailable(f"Ollama could not find {model}: {response.text[:2000]}")
             if not response.ok:
                 raise RuntimeError(f"Ollama returned HTTP {response.status_code} for {model}: {response.text[:2000]}")
             if screening:
@@ -1002,6 +1192,7 @@ def call_model(
         "elapsed_seconds": round(elapsed, 3),
         "prompt_eval_count": body.get("prompt_eval_count"),
         "eval_count": body.get("eval_count"),
+        "done_reason": body.get("done_reason"),
         "total_duration_ns": body.get("total_duration"),
         "load_duration_ns": body.get("load_duration"),
         "prompt_eval_duration_ns": body.get("prompt_eval_duration"),
@@ -1016,21 +1207,20 @@ def run_vision_language_analysis(
     image_path: str | Path,
     report: dict[str, Any],
     model_label: str,
-    output_file: str | Path,
+    views_dir: str | Path,
     *,
     screening: bool = False,
+    progress=None,
 ) -> dict[str, Any]:
     """
-    Run one selected VLM and persist its output independently
-    of detector results and automatic alerts.
+    Run one selected VLM and return its record for the final report.
     """
 
     if model_label not in MODELS:
         raise ValueError(f"Unsupported vision-language model: {model_label}")
 
     image_path = Path(image_path)
-    output_file = Path(output_file)
-    output_file.parent.mkdir(parents=True, exist_ok=True)
+    views_dir = Path(views_dir)
 
     model_name = MODELS[model_label]
 
@@ -1038,7 +1228,7 @@ def run_vision_language_analysis(
         "status": "RUNNING",
         "model_label": model_label,
         "model_name": model_name,
-        "prompt_version": "worker_scene_screening_v6" if screening else PROMPT_VERSION,
+        "prompt_version": "worker_scene_screening_v11" if screening else PROMPT_VERSION,
         "image_path": str(image_path),
         "created_utc": datetime.now(timezone.utc).isoformat(),
         "metadata": {},
@@ -1047,39 +1237,29 @@ def run_vision_language_analysis(
         "error": None,
     }
 
-    def save_record() -> None:
-        output_file.write_text(
-            json.dumps(record, indent=2, ensure_ascii=False),
-            encoding="utf-8",
-        )
-
-    save_record()
-
     try:
         if not image_path.is_file():
             raise FileNotFoundError(f"Image not found: {image_path}")
 
         if screening:
-            screen_worker_views(image_path, report["scene_graph"], model_name, record)
+            screen_worker_views(image_path, report["scene_graph"], model_name, record, progress, views_dir)
         else:
             user_prompt = build_user_prompt(image_path.name, build_detector_evidence(report))
             raw, metadata = call_model(model_name, encode_image(image_path), user_prompt)
             record["raw_response"], record["metadata"] = raw, metadata
             record["analysis"] = extract_json(raw)
 
-        record["status"] = "COMPLETED"
-        save_record()
+        if record["status"] == "RUNNING":
+            record["status"] = "COMPLETED"
         return record
 
     except (ValueError, KeyError, TypeError) as error:
         record["status"] = "VALIDATION_ERROR"
         record["error"] = str(error)
-        save_record()
         return record
     except Exception as error:
         record["status"] = "ERROR"
         record["error"] = f"{type(error).__name__}: {error}"
-        save_record()
         return record
 
 def build_integrated_assessment(
@@ -1327,4 +1507,3 @@ def build_integrated_assessment(
             "does not remove or suppress an automatically generated alert."
         ),
     }
-

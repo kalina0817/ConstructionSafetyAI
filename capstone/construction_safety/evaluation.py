@@ -1,5 +1,5 @@
 import csv
-import json
+from .inference_graph import DETECTIONS, read_report, report_paths
 from pathlib import Path
 
 from construction_safety.config import SCREENING_CATEGORIES
@@ -147,9 +147,8 @@ def load_annotations(csv_path):
 def load_predictions(reports_dir, required_images):
     reports_dir = Path(reports_dir)
     predictions = {}
-    for report_path in reports_dir.rglob("detections.json"):
-        with report_path.open("r", encoding="utf-8") as file:
-            report = json.load(file)
+    for report_path in report_paths(reports_dir, DETECTIONS):
+        report = read_report(report_path)
         image_id = report.get("input_image")
         assessment = report.get("safety_assessment")
         if (

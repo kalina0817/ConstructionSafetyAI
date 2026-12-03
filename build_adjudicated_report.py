@@ -2,18 +2,20 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from inference_graph import DETECTIONS, read_report, report_path
+
 from pipeline_paths import resolve_run_folder
 
 
 def build_adjudicated_report(detections_report, review_report, run_folder):
-    detections_file = run_folder / "detections.json"
+    detections_file = report_path(run_folder, DETECTIONS)
     review_file = run_folder / "human_review.json"
 
     review_source = review_report.get("source_report")
     if not review_source:
         raise ValueError("Human review is missing its source_report.")
 
-    if Path(review_source).resolve() != detections_file.resolve():
+    if Path(review_source).resolve().with_suffix(".graphml") != detections_file.resolve().with_suffix(".graphml"):
         raise ValueError(
             "The review file references a different source report."
         )
@@ -132,7 +134,7 @@ def main():
     run_folder = resolve_run_folder(
         "Adjudicate saved human decisions for an inference run."
     )
-    detections_file = run_folder / "detections.json"
+    detections_file = report_path(run_folder, DETECTIONS)
     review_file = run_folder / "human_review.json"
     output_file = run_folder / "adjudicated_findings.json"
 
@@ -140,8 +142,7 @@ def main():
         if not path.is_file():
             raise FileNotFoundError(f"Required report not found: {path}")
 
-    with detections_file.open("r", encoding="utf-8") as file:
-        detections_report = json.load(file)
+    detections_report = read_report(detections_file)
     with review_file.open("r", encoding="utf-8") as file:
         review_report = json.load(file)
 
