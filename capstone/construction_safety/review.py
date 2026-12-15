@@ -1,6 +1,8 @@
 ﻿import json
 from pathlib import Path
 
+from .inference_graph import DETECTIONS, report_path as find_report_path
+
 
 DECISIONS = {"Pending", "Confirmed", "Rejected", "Uncertain"}
 REVIEW_DISPOSITIONS = {
@@ -205,9 +207,8 @@ def load_review(report, report_path):
     if not isinstance(review, dict):
         raise ValueError("Human review must be a JSON object.")
 
-    if Path(review.get("source_report", "")).resolve() != Path(
-        report_path
-    ).resolve():
+    saved_source = Path(review.get("source_report", "")).resolve().with_suffix(".graphml")
+    if saved_source != Path(report_path).resolve().with_suffix(".graphml"):
         raise ValueError("Human review references a different source report.")
 
     validate_review(report, review)
@@ -229,7 +230,7 @@ def save_review(report, review_path, decisions, review_queue=None):
     review = {
         "schema_version": "2.0",
         "source_report": str(
-            review_path.with_name("detections.json").resolve()
+            find_report_path(review_path.parent, DETECTIONS).resolve()
         ),
         "review_queue": automatic_queue,
         "review_decisions": decisions,

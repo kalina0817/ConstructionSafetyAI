@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+from inference_graph import DETECTIONS, read_report, report_path
+
 import streamlit as st
 
 
@@ -44,7 +46,7 @@ available_runs = sorted(
         folder
         for folder in INFERENCE_ROOT.iterdir()
         if folder.is_dir()
-        and (folder / "detections.json").exists()
+        and report_path(folder, DETECTIONS).exists()
     ],
     key=lambda folder: folder.stat().st_mtime,
     reverse=True
@@ -66,7 +68,7 @@ selected_run = st.selectbox(
 )
 
 run_folder = selected_run
-report_file = run_folder / "detections.json"
+report_file = report_path(run_folder, DETECTIONS)
 annotated_image = run_folder / "unified_detections.jpg"
 review_file = run_folder / "human_review.json"
 
@@ -75,8 +77,7 @@ review_file = run_folder / "human_review.json"
 # LOAD DETECTION REPORT
 # --------------------------------------------------
 
-with report_file.open("r", encoding="utf-8") as file:
-    report = json.load(file)
+report = read_report(report_file)
 
 st.write("**Selected report:**")
 st.code(str(report_file))

@@ -5,6 +5,8 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+from inference_graph import DETECTIONS, read_report, report_path
+
 import streamlit as st
 
 
@@ -52,18 +54,18 @@ def save_json(path, data):
 
 
 def build_adjudicated_report(run_folder):
-    detections_file = run_folder / "detections.json"
+    detections_file = report_path(run_folder, DETECTIONS)
     review_file = run_folder / "human_review.json"
     output_file = run_folder / "adjudicated_findings.json"
 
-    detections_report = load_json(detections_file)
+    detections_report = read_report(detections_file)
     review_report = load_json(review_file)
 
     review_source = Path(
         review_report.get("source_report", "")
     ).resolve()
 
-    if review_source != detections_file.resolve():
+    if review_source.with_suffix(".graphml") != detections_file.resolve().with_suffix(".graphml"):
         raise ValueError(
             "Human review references a different detection report."
         )
@@ -154,18 +156,18 @@ def containment_ratio(inner_box, outer_box):
 
 
 def associate_worker_findings(run_folder, adjudicated):
-    detections_file = run_folder / "detections.json"
+    detections_file = report_path(run_folder, DETECTIONS)
     adjudicated_file = run_folder / "adjudicated_findings.json"
     output_file = run_folder / "worker_level_findings.json"
 
-    detection_report = load_json(detections_file)
+    detection_report = read_report(detections_file)
     detections = detection_report.get("detections", [])
 
     people = [
         (index, detection)
         for index, detection in enumerate(detections)
         if detection.get("class_name") == "Person"
-        and detection.get("bbox_xyxy")
+        and detection.get("box_xyxy")
     ]
 
     grouped = {}
@@ -195,21 +197,21 @@ def associate_worker_findings(run_folder, adjudicated):
                 source = detection
                 break
 
-        if source is None or not source.get("bbox_xyxy"):
+        if source is None or not source.get("box_xyxy"):
             unassigned.append({
                 "finding": finding,
                 "reason": "Original detection or bounding box not found."
             })
             continue
 
-        ppe_box = source["bbox_xyxy"]
+        ppe_box = source["box_xyxy"]
         best_person = None
         best_ratio = 0.0
 
         for person_index, person in people:
             ratio = containment_ratio(
                 ppe_box,
-                person["bbox_xyxy"]
+                person["box_xyxy"]
             )
 
             if ratio > best_ratio:
@@ -235,7 +237,7 @@ def associate_worker_findings(run_folder, adjudicated):
             grouped[group_key] = {
                 "worker_detection_index": person_index,
                 "worker_confidence": person["confidence"],
-                "worker_bbox_xyxy": person["bbox_xyxy"],
+                "worker_box_xyxy": person["box_xyxy"],
                 "ppe_category": class_name,
                 "human_decision": "Confirmed",
                 "original_predictions": []
@@ -245,7 +247,7 @@ def associate_worker_findings(run_folder, adjudicated):
             "candidate_index": finding.get("candidate_index"),
             "confidence": finding.get("confidence"),
             "detector": finding.get("detector"),
-            "bbox_xyxy": source["bbox_xyxy"],
+            "box_xyxy": source["box_xyxy"],
             "containment_ratio": round(best_ratio, 5),
             "reviewer_notes": finding.get("reviewer_notes", "")
         })
@@ -308,7 +310,7 @@ def build_safety_reasoning(run_folder, worker_report, adjudicated):
                 "worker_detection_index"
             ),
             "worker_confidence": finding.get("worker_confidence"),
-            "worker_bbox_xyxy": finding.get("worker_bbox_xyxy"),
+            "worker_box_xyxy": finding.get("worker_box_xyxy"),
             "ppe_category": class_name,
             "human_decision": finding.get("human_decision"),
             "prediction_count": finding.get("prediction_count"),
@@ -527,7 +529,7 @@ run_folder_value = st.session_state.run_folder
 if run_folder_value:
     run_folder = Path(run_folder_value)
 
-    report_file = run_folder / "detections.json"
+    report_file = report_path(run_folder, DETECTIONS)
     annotated_file = run_folder / "unified_detections.jpg"
     review_file = run_folder / "human_review.json"
     adjudicated_file = run_folder / "adjudicated_findings.json"
@@ -541,7 +543,7 @@ if run_folder_value:
         st.error("The detection report is missing.")
         st.stop()
 
-    report = load_json(report_file)
+    report = read_report(report_file)
 
     col1, col2, col3 = st.columns(3)
 

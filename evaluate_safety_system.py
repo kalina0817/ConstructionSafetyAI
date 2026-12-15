@@ -1,6 +1,7 @@
 import argparse
 import csv
 import json
+from inference_graph import DETECTIONS, SCREENING, read_report, report_paths
 from pathlib import Path
 
 from evaluation_metrics import binary_metrics, cohen_kappa
@@ -110,13 +111,18 @@ def load_gold_annotations(csv_path):
 
 def load_system_predictions(reports_dir, required_images):
     predictions = {}
-    for report_path in reports_dir.rglob("detections.json"):
-        with report_path.open("r", encoding="utf-8") as file:
-            report = json.load(file)
+    screening_paths = report_paths(reports_dir, SCREENING)
+    screening_folders = {path.parent for path in screening_paths}
+    earlier_paths = [path for path in report_paths(reports_dir, DETECTIONS) if path.parent not in screening_folders]
+    for report_path in [*screening_paths, *earlier_paths]:
+        report = read_report(report_path)
         assessment = report.get("safety_assessment")
-        input_image = report.get("input_image")
+        input_image = report.get("original_photo_name") or report.get("input_image")
         if (
             not isinstance(assessment, dict)
+            or assessment.get("status") == "AWAITING_REASONING"
+            or report.get("detection_error")
+            or report.get("reasoning_status") == "RUNNING"
             or not isinstance(input_image, str)
             or not input_image
         ):
